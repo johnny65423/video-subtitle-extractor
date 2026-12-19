@@ -35,6 +35,19 @@ class SettingInterface(QtWidgets.QVBoxLayout):
         )
         self.addWidget(self.language_combo)
 
+        # 简体中文字幕转繁体中文（仅字幕语言为简体中文时可用）
+        self.convert_traditional_switch = SwitchSettingCard(
+            configItem=config.convertToTraditional,
+            icon=FluentIcon.SYNC,
+            title=tr["Setting"]["ConvertToTraditional"],
+            content=tr["Setting"]["ConvertToTraditionalDesc"],
+            parent=parent
+        )
+        self.addWidget(self.convert_traditional_switch)
+        self.convert_traditional_switch.setEnabled(config.language.value == 'ch')
+        config.language.valueChanged.connect(
+            lambda value: self.convert_traditional_switch.setEnabled(value == 'ch'))
+
         # 识别模式设置
         self.mode_combo = ComboBoxSettingCard(
             configItem=config.mode,

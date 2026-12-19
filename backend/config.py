@@ -50,6 +50,8 @@ class Config(QConfig):
 
     # 字幕语言设置
     language = OptionsConfigItem("Main", "Language", "ch", OptionsValidator([name for name in tr["Language"]]))
+    # 字幕语言为简体中文时，是否将识别结果转换为繁体中文（OpenCC s2tw）
+    convertToTraditional = ConfigItem("Main", "ConvertToTraditional", False, BoolValidator())
     # 识别模式设置
     mode = OptionsConfigItem("Main", "Mode", "fast",  OptionsValidator(["auto", "fast", "accurate"]))
     # 是否生成TXT文本字幕

@@ -198,6 +198,9 @@ class SubtitleExtractor:
 
         self.update_progress(post=90)
 
+        if config.language.value == 'ch' and config.convertToTraditional.value:
+            self.convert_srt_to_traditional(self.subtitle_output_path)
+
         if config.wordSegmentation.value:
             reformat.execute(self.subtitle_output_path, config.language.value)
         self.append_output(tr['Main']['FinishGenerateSub'], f"{round(time.time() - start_time, 2)}s")
@@ -1160,6 +1163,17 @@ class SubtitleExtractor:
         # 开启线程负责更新OCR进度
         Thread(target=get_ocr_progress, daemon=True).start()
         return process
+
+    def convert_srt_to_traditional(self, srt_file):
+        """
+        使用 OpenCC (s2tw) 将简体中文字幕转换为繁体中文
+        """
+        from opencc import OpenCC
+        converter = OpenCC('s2tw')
+        subs = pysrt.open(srt_file, encoding='utf-8')
+        for sub in subs:
+            sub.text = converter.convert(sub.text)
+        subs.save(srt_file, encoding='utf-8')
 
     def srt2txt(self, srt_file):
         subs = pysrt.open(srt_file, encoding='utf-8')
