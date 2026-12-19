@@ -271,7 +271,7 @@ class SubtitleExtractor:
         frame_lru_list_max_size = 2
         ocr_args_list = []
         compare_ocr_result_cache = {}
-        tbar = tqdm(total=int(self.frame_count), unit='f', position=0, file=sys.__stdout__)
+        tbar = tqdm(total=int(self.frame_count), unit='f', position=0, file=sys.__stdout__, disable=sys.__stdout__ is None)
         first_flag = True
         is_finding_start_frame_no = False
         is_finding_end_frame_no = False
@@ -397,43 +397,15 @@ class SubtitleExtractor:
             processed_image = set()
             rgb_images_path = os.path.join(self.temp_output_dir, 'RGBImages')
             time_pattern = re.compile(r'^\d+_\d+_\d+_\d+__')
-            while self.vsf_running and not self.isFinished:
-                time.sleep(0.2)
+
+            def scan():
                 # 如果还没有rgb_images_path说明vsf还没处理完
-                if not os.path.exists(rgb_images_path):
-                    # 继续等待
-                    continue
-                try:
-                    # 将列表按文件名排序
-                    rgb_images = sorted(os.listdir(rgb_images_path))
-                    for rgb_image in rgb_images:
-                        # 如果当前图片已被处理，则跳过
-                        if rgb_image in processed_image:
-                            continue
-                        if not time_pattern.match(rgb_image):
-                            continue
-                        # self.append_output('rgb_image: ', rgb_image)
-                        processed_image.add(rgb_image)
-                        # 根据vsf生成的文件名读取时间
-                        h, m, s, ms = rgb_image.split('__')[0].split('_')
-                        total_ms = int(ms) + int(s) * 1000 + int(m) * 60 * 1000 + int(h) * 60 * 60 * 1000
-                        if total_ms > last_total_ms:
-                            frame_no = int(total_ms / self.fps)
-                            task = (self.frame_count, frame_no, None, None, total_ms, config.subtitleArea.value)
-                            self.subtitle_ocr_task_queue.put(task)
-                        last_total_ms = total_ms
-                        if total_ms / duration_ms >= 1:
-                            self.update_progress(frame_extract=100)
-                            return
-                        else:
-                            self.update_progress(frame_extract=(total_ms / duration_ms) * 100)
-                # 文件被清理了
-                except FileNotFoundError:
+                if state['done'] or not os.path.exists(rgb_images_path):
                     return
 
         def vsf_output(out, ):
             duration_ms = (self.frame_count / self.fps) * 1000
-            last_total_ms = 0
+            state = {'last_total_ms': 0, 'done': False}
             for line in iter(out.readline, b''):
                 line = line.decode("utf-8")
                 # self.append_output('line', line, type(line), line.startswith('Frame: '))
@@ -482,13 +454,14 @@ class SubtitleExtractor:
             cpu_count = config.videoSubFinderCpuCores.value
         if platform.system() == 'Windows':
             # 定义执行命令
-            cmd = f"{path_vsf} --use_cuda -c -r -i \"{self.video_path}\" -o \"{self.temp_output_dir}\" -ces \"{self.vsf_subtitle}\" "
+            cmd = f"\"{path_vsf}\" --use_cuda -c -r -i \"{self.video_path}\" -o \"{self.temp_output_dir}\" -ces \"{self.vsf_subtitle}\" "
             cmd += f"-te {top_end} -be {bottom_end} -le {left_end} -re {right_end} -nthr {cpu_count} -nocrthr {cpu_count} "
             cmd += f"--open_video_{config.videoSubFinderDecoder.value.value.lower()} "
             # 计算进度
             try:
                 self.vsf_running = True
-                Thread(target=count_process, daemon=True).start()       
+                count_thread = Thread(target=count_process, daemon=True)
+                count_thread.start()
                 # 已知BUG: test_chinese_cht.flv在net drive上会导致无法停止, 但在本地不会, 可能是vsf的原因
                 p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=1,
                                     close_fds='posix' in sys.builtin_module_names, shell=False, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
@@ -499,7 +472,7 @@ class SubtitleExtractor:
                 self.vsf_running = False
         else:
             # 定义执行命令
-            cmd = f"{path_vsf} -c -r -i \"{self.video_path}\" -o \"{self.temp_output_dir}\" -ces \"{self.vsf_subtitle}\" "
+            cmd = f"\"{path_vsf}\" -c -r -i \"{self.video_path}\" -o \"{self.temp_output_dir}\" -ces \"{self.vsf_subtitle}\" "
             if self.hardware_accelerator.has_accelerator():
                 cmd += "--use_cuda "
             cmd += f"-te {top_end} -be {bottom_end} -le {left_end} -re {right_end} -nthr {cpu_count} -dsi "
@@ -515,6 +488,40 @@ class SubtitleExtractor:
                 p.wait()
             finally:
                 self.vsf_running = False
+                # 将列表按文件名排序
+                rgb_images = sorted(os.listdir(rgb_images_path))
+                for rgb_image in rgb_images:
+                    # 如果当前图片已被处理，则跳过
+                    if rgb_image in processed_image:
+                        continue
+                    if not time_pattern.match(rgb_image):
+                        continue
+                    processed_image.add(rgb_image)
+                    # 根据vsf生成的文件名读取时间
+                    h, m, s, ms = rgb_image.split('__')[0].split('_')
+                    total_ms = int(ms) + int(s) * 1000 + int(m) * 60 * 1000 + int(h) * 60 * 60 * 1000
+                    if total_ms > state['last_total_ms']:
+                        frame_no = int(total_ms / self.fps)
+                        task = (self.frame_count, frame_no, None, None, total_ms, config.subtitleArea.value)
+                        self.subtitle_ocr_task_queue.put(task)
+                    state['last_total_ms'] = total_ms
+                    if total_ms / duration_ms >= 1:
+                        self.update_progress(frame_extract=100)
+                        state['done'] = True
+                        return
+                    else:
+                        self.update_progress(frame_extract=(total_ms / duration_ms) * 100)
+
+            try:
+                while self.vsf_running and not self.isFinished:
+                    time.sleep(0.2)
+                    scan()
+                # vsf结束后再扫描一次，避免遗漏最后写入的图片
+                if not self.isFinished:
+                    scan()
+            # 文件被清理了
+            except FileNotFoundError:
+                return
     def filter_watermark(self):
         """
         去除原始字幕文本中的水印区域的文本
@@ -582,6 +589,8 @@ class SubtitleExtractor:
         """
         # 获取潜在字幕区域
         subtitle_area = self._detect_subtitle_area()[0][0]
+            # 等待剩余图片都加入OCR任务队列后再返回，确保结束标志在所有任务之后
+            count_thread.join()
 
         # 随机选择一帧，将所水印区域标记出来，用户看图判断是否是水印区域
         cap = cv2.VideoCapture(self.video_path)
