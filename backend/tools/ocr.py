@@ -163,6 +163,8 @@ class OcrRecogniser:
             use_textline_orientation=False,
             text_rec_score_thresh=0,
             device=device,
+            # paddlepaddle 3.3 的 oneDNN 推论会抛出 ConvertPirAttribute2RuntimeAttribute 错误，导致 OCR 进程中断
+            enable_mkldnn=False,
         )
         if self.det_thresh is not None:
             kwargs['text_det_thresh'] = self.det_thresh
