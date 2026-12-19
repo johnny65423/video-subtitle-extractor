@@ -114,6 +114,8 @@ Make sure you have Python 3.12+ installed.
 
 Use a virtual environment to manage project dependencies and avoid conflicts with the system environment.
 
+> With [uv](https://docs.astral.sh/uv/) (CPU build), run `uv sync` in the source directory to create the virtual environment and install dependencies, then start the app with `uv run python gui.py`. For DirectML use `uv sync --extra directml`. For CUDA and other builds, follow the steps below.
+
 (1) Create and activate a virtual environment
 ```shell
 python -m venv videoEnv

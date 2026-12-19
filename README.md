@@ -111,6 +111,8 @@ Video-subtitle-extractor (VSE) 是一款将视频中的硬字幕提取为外挂�
 
 请使用虚拟环境来管理项目依赖，避免与系统环境冲突
 
+> 使用 [uv](https://docs.astral.sh/uv/) 管理时（CPU 版本），在源码目录执行 `uv sync` 即可建立虚拟环境并安装依赖，之后用 `uv run python gui.py` 启动；DirectML 版本使用 `uv sync --extra directml`。CUDA 等其他版本仍请按下文步骤安装。
+
 （1）创建虚拟环境并激活
 ```shell
 python -m venv videoEnv
