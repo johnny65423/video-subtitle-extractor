@@ -3,8 +3,10 @@ from backend.config import BASE_DIR, config
 
 
 class PaddleModelConfig:
-    def __init__(self, hardware_accelerator):
+    def __init__(self, hardware_accelerator, prefer_server=False):
         self.hardware_accelerator = hardware_accelerator
+        # 为True时无论识别模式为何都使用 server 模型（GPU扫描模式用于提升单笔画文字的识别）
+        self.use_mobile = config.mode.value == 'fast' and not prefer_server
         # 设置识别语言
         self.REC_CHAR_TYPE = config.language.value
 
@@ -114,7 +116,7 @@ class PaddleModelConfig:
         v5_base = os.path.join(self.MODEL_BASE, 'V5')
 
         # 快速模式优先使用 mobile 模型，否则使用 server 模型
-        if config.mode.value == 'fast':
+        if self.use_mobile:
             det_model_path = os.path.join(v5_base, 'PP-OCRv5_mobile_det_infer')
             if not os.path.exists(det_model_path):
                 det_model_path = os.path.join(v5_base, 'PP-OCRv5_server_det_infer')
@@ -126,7 +128,7 @@ class PaddleModelConfig:
         det_model_name = self._read_model_name_from_yaml(det_model_path)
 
         # 快速模式：中文(简/繁)、英文、日文使用通用 mobile 模型，其他语言使用对应的专用模型
-        if config.mode.value == 'fast' and self.REC_CHAR_TYPE in ('ch', 'chinese_cht', 'en', 'japan'):
+        if self.use_mobile and self.REC_CHAR_TYPE in ('ch', 'chinese_cht', 'en', 'japan'):
             rec_model_path = os.path.join(v5_base, 'PP-OCRv5_mobile_rec_infer')
             if os.path.exists(rec_model_path):
                 rec_model_name = self._read_model_name_from_yaml(rec_model_path)

@@ -74,6 +74,8 @@ class SubtitleExtractor:
         self.subtitle_output_dir = os.path.join(self.temp_output_dir, 'subtitle')
         # 定义是否使用vsf提取字幕帧
         self.use_vsf = False
+        # 是否使用GPU扫描字幕帧
+        self.use_gpu_scan = False
         # 定义vsf的字幕输出路径
         self.vsf_subtitle = os.path.join(self.subtitle_output_dir, 'raw_vsf.srt')
         # 提取的原始字幕文本存储路径
@@ -121,7 +123,11 @@ class SubtitleExtractor:
         self.append_output(f"  {tr['Main']['FrameCount']}：{self.frame_count}"
               f"  |  {tr['Main']['FrameRate']}：{self.fps}")
         # 打印加载模型信息
-        self.append_output(f"  DET: {os.path.basename(self.model_config.DET_MODEL_PATH)}  |  REC: {os.path.basename(self.model_config.REC_MODEL_PATH)}")
+        model_config = self.model_config
+        if self.sub_area is not None and config.subtitleScanner.value == SubtitleScanner.GPU:
+            # GPU扫描模式的OCR固定使用 server 模型
+            model_config = PaddleModelConfig(self.hardware_accelerator, prefer_server=True)
+        self.append_output(f"  DET: {os.path.basename(model_config.DET_MODEL_PATH)}  |  REC: {os.path.basename(model_config.REC_MODEL_PATH)}")
         self.append_output('-----------------------------')
         # 打印视频帧提取开始提示
         self.append_output(tr['Main']['StartProcessFrame'])
@@ -133,12 +139,19 @@ class SubtitleExtractor:
         if not os.path.exists(self.subtitle_output_dir):
             os.makedirs(self.subtitle_output_dir)
         self.capture_frame_with_subtitle_area()
+        # 设置为GPU扫描且有字幕区域时，以GPU扫描取代VideoSubFinder/字幕检测（需在启动OCR进程前决定，OCR设置随之不同）
+        self.use_gpu_scan = (self.sub_area is not None
+                             and config.subtitleScanner.value == SubtitleScanner.GPU
+                             and self._gpu_scan_available())
         # 创建一个字幕OCR识别进程
         subtitle_ocr_process = self.start_subtitle_ocr_async()
         if self.sub_area is not None:
             if platform.system() in ['Windows', 'Linux', 'Darwin']:
+                if self.use_gpu_scan:
+                    if not self.extract_frame_by_gpu():
+                        self.extract_frame_by_vsf()
                 # 使用GPU且使用accurate模式时才开放此方法：
-                if self.hardware_accelerator.has_accelerator() and config.mode.value == 'accurate':
+                elif self.hardware_accelerator.has_accelerator() and config.mode.value == 'accurate':
                     self.extract_frame_by_det()
                 else:
                     self.extract_frame_by_vsf()
@@ -383,6 +396,78 @@ class SubtitleExtractor:
             self.subtitle_ocr_task_queue.put(task)
         self.video_cap.release()
 
+    def _gpu_scan_available(self):
+        from backend.tools.gpu_scanner import ffmpeg_available
+        if ffmpeg_available():
+            return True
+        self.append_output(tr['Main']['GpuScanNoFfmpeg'])
+        return False
+
+    def extract_frame_by_gpu(self):
+        """
+        通过GPU硬件解码扫描字幕区域，找出字幕出现、消失与换句的时间点，取代VideoSubFinder
+        产生与VideoSubFinder相同格式的时间轴文件(raw_vsf.srt)，后续沿用VSF的字幕生成流程
+        :return 是否成功（失败时由调用方改用VideoSubFinder）
+        """
+        from backend.tools.gpu_scanner import GpuSubtitleScanner
+        if self.video_cap:
+            self.video_cap.release()
+            self.video_cap = None
+        # 片段起始帧 -> 起始毫秒；保证每个片段换算出的帧号(作为对应OCR结果的键)不重复
+        start_ms_map = {}
+        used_keys = set()
+
+        def on_sample(seg_start, bgr, origin, is_retry):
+            if is_retry:
+                # 同一片段的备用图，沿用第一张的帧号；OCR进程只在第一张辨识不出文字时才使用
+                if seg_start not in start_ms_map:
+                    return
+                start_ms = start_ms_map[seg_start]
+            else:
+                start_ms = int(seg_start / self.fps * 1000)
+                while self._timestamp_to_frameno(start_ms) in used_keys:
+                    start_ms += 1
+                used_keys.add(self._timestamp_to_frameno(start_ms))
+                start_ms_map[seg_start] = start_ms
+            frame_no = self._timestamp_to_frameno(start_ms)
+            # 第7项附带字幕区域图片，OCR进程直接使用，无需再从视频读取
+            payload = (bgr, origin[0], origin[1], int(self.frame_height), int(self.frame_width), is_retry)
+            self.subtitle_ocr_task_queue.put(
+                (self.frame_count, frame_no, None, None, start_ms, config.subtitleArea.value, payload))
+
+        def on_progress(frame_index):
+            self.update_progress(frame_extract=min(99, frame_index / max(self.frame_count, 1) * 100))
+
+        def on_process_start(proc):
+            ProcessManager.instance().add_process(proc)
+            self.manage_process(proc.pid)
+
+        try:
+            # 与 OCR 裁剪字幕区域时的边距一致（见 subtitle_ocr.predict_in_sub_area）
+            margin = 16 + int(config.subtitleAreaDeviationRate.value / 100.0
+                              * max(self.sub_area.width, self.sub_area.height))
+            scanner = GpuSubtitleScanner(self.video_path, self.sub_area, self.frame_width, self.frame_height,
+                                         on_sample, on_progress, on_process_start, margin=margin)
+            segments = scanner.scan(use_gpu=self.hardware_accelerator.has_cuda())
+        except Exception as e:
+            self.append_output(tr['Main']['GpuScanFailed'].format(e))
+            return False
+        if scanner.stopped:
+            return True
+        self.append_output(tr['Main']['GpuScanDone'].format(scanner.decoder_mode, len(segments)))
+        self.use_vsf = True
+        subs = []
+        for seg in segments:
+            if seg.start not in start_ms_map:
+                continue
+            start_ms = start_ms_map[seg.start]
+            end_ms = max(start_ms + 1, int((seg.end + 1) / self.fps * 1000))
+            subs.append(pysrt.SubRipItem(index=len(subs) + 1, start=pysrt.SubRipTime(milliseconds=start_ms),
+                                         end=pysrt.SubRipTime(milliseconds=end_ms), text=''))
+        pysrt.SubRipFile(subs).save(self.vsf_subtitle, encoding='utf-8')
+        self.update_progress(frame_extract=100)
+        return True
+
     def extract_frame_by_vsf(self):
         """
        通过调用videoSubFinder获取字幕帧
@@ -393,7 +478,7 @@ class SubtitleExtractor:
             self.video_cap = None
         def count_process():
             duration_ms = (self.frame_count / self.fps) * 1000
-            last_total_ms = 0
+            state = {'last_total_ms': 0, 'done': False}
             processed_image = set()
             rgb_images_path = os.path.join(self.temp_output_dir, 'RGBImages')
             time_pattern = re.compile(r'^\d+_\d+_\d+_\d+__')
@@ -402,10 +487,44 @@ class SubtitleExtractor:
                 # 如果还没有rgb_images_path说明vsf还没处理完
                 if state['done'] or not os.path.exists(rgb_images_path):
                     return
+                # 将列表按文件名排序
+                rgb_images = sorted(os.listdir(rgb_images_path))
+                for rgb_image in rgb_images:
+                    # 如果当前图片已被处理，则跳过
+                    if rgb_image in processed_image:
+                        continue
+                    if not time_pattern.match(rgb_image):
+                        continue
+                    processed_image.add(rgb_image)
+                    # 根据vsf生成的文件名读取时间
+                    h, m, s, ms = rgb_image.split('__')[0].split('_')
+                    total_ms = int(ms) + int(s) * 1000 + int(m) * 60 * 1000 + int(h) * 60 * 60 * 1000
+                    if total_ms > state['last_total_ms']:
+                        frame_no = int(total_ms / self.fps)
+                        task = (self.frame_count, frame_no, None, None, total_ms, config.subtitleArea.value)
+                        self.subtitle_ocr_task_queue.put(task)
+                    state['last_total_ms'] = total_ms
+                    if total_ms / duration_ms >= 1:
+                        self.update_progress(frame_extract=100)
+                        state['done'] = True
+                        return
+                    else:
+                        self.update_progress(frame_extract=(total_ms / duration_ms) * 100)
+
+            try:
+                while self.vsf_running and not self.isFinished:
+                    time.sleep(0.2)
+                    scan()
+                # vsf结束后再扫描一次，避免遗漏最后写入的图片
+                if not self.isFinished:
+                    scan()
+            # 文件被清理了
+            except FileNotFoundError:
+                return
 
         def vsf_output(out, ):
             duration_ms = (self.frame_count / self.fps) * 1000
-            state = {'last_total_ms': 0, 'done': False}
+            last_total_ms = 0
             for line in iter(out.readline, b''):
                 line = line.decode("utf-8")
                 # self.append_output('line', line, type(line), line.startswith('Frame: '))
@@ -470,6 +589,8 @@ class SubtitleExtractor:
                 p.wait()
             finally:
                 self.vsf_running = False
+            # 等待剩余图片都加入OCR任务队列后再返回，确保结束标志在所有任务之后
+            count_thread.join()
         else:
             # 定义执行命令
             cmd = f"\"{path_vsf}\" -c -r -i \"{self.video_path}\" -o \"{self.temp_output_dir}\" -ces \"{self.vsf_subtitle}\" "
@@ -488,40 +609,6 @@ class SubtitleExtractor:
                 p.wait()
             finally:
                 self.vsf_running = False
-                # 将列表按文件名排序
-                rgb_images = sorted(os.listdir(rgb_images_path))
-                for rgb_image in rgb_images:
-                    # 如果当前图片已被处理，则跳过
-                    if rgb_image in processed_image:
-                        continue
-                    if not time_pattern.match(rgb_image):
-                        continue
-                    processed_image.add(rgb_image)
-                    # 根据vsf生成的文件名读取时间
-                    h, m, s, ms = rgb_image.split('__')[0].split('_')
-                    total_ms = int(ms) + int(s) * 1000 + int(m) * 60 * 1000 + int(h) * 60 * 60 * 1000
-                    if total_ms > state['last_total_ms']:
-                        frame_no = int(total_ms / self.fps)
-                        task = (self.frame_count, frame_no, None, None, total_ms, config.subtitleArea.value)
-                        self.subtitle_ocr_task_queue.put(task)
-                    state['last_total_ms'] = total_ms
-                    if total_ms / duration_ms >= 1:
-                        self.update_progress(frame_extract=100)
-                        state['done'] = True
-                        return
-                    else:
-                        self.update_progress(frame_extract=(total_ms / duration_ms) * 100)
-
-            try:
-                while self.vsf_running and not self.isFinished:
-                    time.sleep(0.2)
-                    scan()
-                # vsf结束后再扫描一次，避免遗漏最后写入的图片
-                if not self.isFinished:
-                    scan()
-            # 文件被清理了
-            except FileNotFoundError:
-                return
     def filter_watermark(self):
         """
         去除原始字幕文本中的水印区域的文本
@@ -589,8 +676,6 @@ class SubtitleExtractor:
         """
         # 获取潜在字幕区域
         subtitle_area = self._detect_subtitle_area()[0][0]
-            # 等待剩余图片都加入OCR任务队列后再返回，确保结束标志在所有任务之后
-            count_thread.join()
 
         # 随机选择一帧，将所水印区域标记出来，用户看图判断是否是水印区域
         cap = cv2.VideoCapture(self.video_path)
@@ -665,8 +750,9 @@ class SubtitleExtractor:
         for sub in subs:
             sub.start.no = self._timestamp_to_frameno(sub.start.ordinal)
             sub_no_map[sub.start.no] = sub
+        segment_times = {no: (sub.start.ordinal, sub.end.ordinal) for no, sub in sub_no_map.items()}
 
-        subtitle_content = self._remove_duplicate_subtitle()
+        subtitle_content = self._remove_duplicate_subtitle(segment_times)
         subtitle_content_start_map = {int(a[0]): a for a in subtitle_content}
         final_subtitles = []
         for sub in subs:
@@ -764,9 +850,11 @@ class SubtitleExtractor:
     def _frameno_to_milliseconds(self, frame_no):
         return float(int(frame_no / self.fps * 1000))
 
-    def _remove_duplicate_subtitle(self):
+    def _remove_duplicate_subtitle(self, segment_times=None):
         """
         读取原始的raw txt，去除重复行，返回去除了重复后的字幕列表
+        :param segment_times 帧号 -> (开始毫秒, 结束毫秒)，提供时相邻两行之间的空档超过 MERGE_MAX_GAP_MS 就不合并，
+               避免间隔出现的相同字幕（如反复出现的「一 二」）被合并成一条很长的字幕
         """
         self._concat_content_with_same_frameno()
         with open(self.raw_subtitle_path, mode='r', encoding='utf-8') as r:
@@ -795,7 +883,8 @@ class SubtitleExtractor:
                     self.update_progress(post=20 + int(65 * idx_j / content_list_len))
                 # 计算当前行与下一行的Levenshtein距离
                 # 判决idx_j的下一帧是否与idx_i不同，若不同（或者是最后一帧）则找到结束帧
-                if idx_j + 1 == content_list_len or ratio(i.content.replace(' ', ''), content_list[idx_j + 1].content.replace(' ', '')) < (config.thresholdTextSimilarity.value / 100.0):
+                if idx_j + 1 == content_list_len or ratio(i.content.replace(' ', ''), content_list[idx_j + 1].content.replace(' ', '')) < (config.thresholdTextSimilarity.value / 100.0) \
+                        or self._gap_too_long(segment_times, content_list[idx_j].no, content_list[idx_j + 1].no):
                     # 若找到终点帧,定义字幕结束帧帧号
                     end_frame = content_list[idx_j].no
                     if not self.use_vsf:
@@ -815,6 +904,18 @@ class SubtitleExtractor:
                     idx_j += 1
                     continue
         return unique_subtitle_list
+
+    # 相同文字的两段字幕之间空档超过此值时视为两条不同的字幕
+    MERGE_MAX_GAP_MS = 500
+
+    def _gap_too_long(self, segment_times, frame_no_a, frame_no_b):
+        if not segment_times:
+            return False
+        a = segment_times.get(int(frame_no_a))
+        b = segment_times.get(int(frame_no_b))
+        if a is None or b is None:
+            return False
+        return b[0] - a[1] > self.MERGE_MAX_GAP_MS
 
     def _concat_content_with_same_frameno(self):
         """
@@ -837,7 +938,8 @@ class SubtitleExtractor:
 
         with open(self.raw_subtitle_path, mode='w', encoding='utf-8') as f:
             for frame_no, (coordinate, contents) in grouped.items():
-                merged = ' '.join(contents).replace('\n', ' ')
+                # 去掉每段的换行与首尾空白后再以单个空格相连，避免出现开头空格或连续空格
+                merged = ' '.join(c.strip() for c in contents if c.strip())
                 if not merged.endswith('\n'):
                     merged += '\n'
                 merged = unicodedata.normalize('NFKC', merged)
@@ -1047,6 +1149,8 @@ class SubtitleExtractor:
             'SUB_AREA_DEVIATION_RATE': config.subtitleAreaDeviationRate.value / 100.0,
             'DEBUG_OCR_LOSS': config.debugOcrLoss.value,
             'HARDWARD_ACCELERATOR': self.hardware_accelerator,
+            # GPU扫描模式：每个字幕片段只识别一张图，可负担较慢但对单笔画文字更准确的识别设置
+            'SMALL_TEXT_ENHANCE': getattr(self, 'use_gpu_scan', False),
         }
         process, task_queue, progress_queue = subtitle_ocr.async_start(self.video_path, self.raw_subtitle_path, self.sub_area, options)
         ProcessManager.instance().add_process(process)

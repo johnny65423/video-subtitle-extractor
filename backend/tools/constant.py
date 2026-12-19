@@ -24,6 +24,12 @@ class VideoSubFinderDecoder(Enum):
     OPENCV = "OpenCV"
     FFMPEG = "FFmpeg"
 
+
+# 字幕帧扫描方式
+class SubtitleScanner(Enum):
+    VIDEO_SUB_FINDER = "VideoSubFinder"
+    GPU = "GPU"
+
 BGR_COLOR_GREEN = (0, 0xff, 0)
 BGR_COLOR_BLUE = (0xff, 0, 0)
 BGR_COLOR_RED = (0, 0, 0xff)

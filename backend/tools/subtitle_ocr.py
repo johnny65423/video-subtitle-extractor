@@ -1,5 +1,7 @@
 import os
+import platform
 import re
+import sys
 from multiprocessing import Queue, Process
 import cv2
 from PIL import ImageFont, ImageDraw, Image
@@ -26,7 +28,7 @@ def extract_subtitles(data, text_recogniser, img, raw_subtitles,
     rec_res = rec_res_arg
     # 如果没有检测结果，则获取检测结果
     if dt_box is None or rec_res is None:
-        dt_box, rec_res = text_recogniser.predict(img)
+        dt_box, rec_res = predict_in_sub_area(text_recogniser, img, sub_area, options)
         # rec_res格式为： ("hello", 0.997)
     # 获取文本坐标
     coordinates = get_coordinates(dt_box)
@@ -91,6 +93,81 @@ def extract_subtitles(data, text_recogniser, img, raw_subtitles,
     dump_debug_info(options, line, img, loss_list, ocr_loss_debug_path, sub_area, data)
 
 
+# 单笔画文字（如「一、二」）增强：字幕区域四周以边缘像素补边，再放大后识别
+SMALL_TEXT_PAD = 24
+SMALL_TEXT_SCALE = 2
+SMALL_TEXT_DET_THRESH = 0.2
+
+
+def predict_small_text(text_recogniser, img):
+    """
+    补边并放大后识别，再把检测框坐标换算回原图坐标
+    小而细的笔画（如「一」）在原尺寸下检测模型常检测不到
+    """
+    padded = cv2.copyMakeBorder(img, SMALL_TEXT_PAD, SMALL_TEXT_PAD, SMALL_TEXT_PAD, SMALL_TEXT_PAD,
+                                cv2.BORDER_REPLICATE)
+    scaled = cv2.resize(padded, None, fx=SMALL_TEXT_SCALE, fy=SMALL_TEXT_SCALE, interpolation=cv2.INTER_CUBIC)
+    dt_box, rec_res = text_recogniser.predict(scaled)
+    h, w = img.shape[:2]
+
+    def back(v, limit):
+        return int(min(max(v / SMALL_TEXT_SCALE - SMALL_TEXT_PAD, 0), limit))
+    dt_box = [[(back(x, w), back(y, h)) for x, y in box] for box in dt_box]
+    return sort_boxes_by_line(dt_box, rec_res)
+
+
+def sort_boxes_by_line(dt_box, rec_res):
+    """
+    按行重新排序：垂直中心落在同一行高度范围内的框视为同一行，行内由左至右
+    「一」这类扁平文字的上缘比同行其他字低很多，按上缘分行会被误判为另一行
+    """
+    items = []
+    for box, rec in zip(dt_box, rec_res):
+        ys = [p[1] for p in box]
+        xs = [p[0] for p in box]
+        items.append(((min(ys) + max(ys)) / 2, max(ys) - min(ys), min(xs), box, rec))
+    items.sort(key=lambda it: it[0])
+    lines = []
+    for it in items:
+        if lines:
+            line = lines[-1]
+            line_height = max(i[1] for i in line)
+            line_center = sum(i[0] for i in line) / len(line)
+            if abs(it[0] - line_center) <= max(line_height, it[1]) / 2:
+                line.append(it)
+                continue
+        lines.append([it])
+    ordered = [it for line in lines for it in sorted(line, key=lambda i: i[2])]
+    return [it[3] for it in ordered], [it[4] for it in ordered]
+
+
+def predict_in_sub_area(text_recogniser, img, sub_area, options):
+    """
+    只对字幕区域（加少量边距）进行OCR，再把检测框坐标换算回整张视频帧的坐标
+    边距让刚好压在区域边界上的文字能被完整检测，之后照常被越界规则过滤
+    """
+    small_text = getattr(options, 'SMALL_TEXT_ENHANCE', False)
+    if sub_area is None:
+        return predict_small_text(text_recogniser, img) if small_text else text_recogniser.predict(img)
+    h, w = img.shape[:2]
+    margin = 16 + int(options.SUB_AREA_DEVIATION_RATE * max(sub_area.width, sub_area.height))
+    x0 = max(0, int(sub_area.xmin) - margin)
+    y0 = max(0, int(sub_area.ymin) - margin)
+    # 对齐到10的倍数：predict 会把行的 y 坐标按10像素取整分组，对齐后换算回原坐标结果不变
+    y0 -= y0 % 10
+    x1 = min(w, int(sub_area.xmax) + margin)
+    y1 = min(h, int(sub_area.ymax) + margin)
+    if x1 <= x0 or y1 <= y0:
+        return predict_small_text(text_recogniser, img) if small_text else text_recogniser.predict(img)
+    crop = np.ascontiguousarray(img[y0:y1, x0:x1])
+    if small_text:
+        dt_box, rec_res = predict_small_text(text_recogniser, crop)
+    else:
+        dt_box, rec_res = text_recogniser.predict(crop)
+    dt_box = [[(x + x0, y + y0) for x, y in box] for box in dt_box]
+    return dt_box, rec_res
+
+
 def dump_debug_info(options, line, img, loss_list, ocr_loss_debug_path, sub_area, data):
     loss = False
     if options.DEBUG_OCR_LOSS and options.REC_CHAR_TYPE in ('ch', 'japan ', 'korea', 'ch_tra'):
@@ -135,6 +212,10 @@ def ocr_task_consumer(ocr_queue, raw_subtitle_path, sub_area, video_path, option
     # 初始化文本识别对象
     text_recogniser = OcrRecogniser()
     text_recogniser.hardware_accelerator = options.HARDWARD_ACCELERATOR
+    if getattr(options, 'SMALL_TEXT_ENHANCE', False):
+        # 实验得出对「一、二」等单笔画文字最佳的设置：server 模型 + 较低的检测阈值
+        text_recogniser.prefer_server_models = True
+        text_recogniser.det_thresh = SMALL_TEXT_DET_THRESH
     # 丢失字幕的存储路径
     ocr_loss_debug_path = os.path.join(os.path.abspath(os.path.splitext(video_path)[0]), 'loss')
     # 删除之前的缓存垃圾
@@ -143,18 +224,26 @@ def ocr_task_consumer(ocr_queue, raw_subtitle_path, sub_area, video_path, option
 
     raw_subtitles = []
     processed_count = 0
+    # 已辨识出文字的帧号：同一帧号的备用图只在第一张辨识不出文字时才需要辨识
+    recognised_frames = set()
     try:
         while True:
             try:
-                frame_no, frame, dt_box, rec_res = ocr_queue.get(block=True)
+                item = ocr_queue.get(block=True)
+                frame_no, frame, dt_box, rec_res = item[:4]
+                is_retry = len(item) > 4 and item[4]
                 if frame_no == -1:
                     # frame 是生产者统计的总帧数
                     total_tasks = frame if frame is not None else processed_count
                     progress_queue.put((-1, total_tasks))
                     return
-                data['i'] = frame_no
-                extract_subtitles(data, text_recogniser, frame, raw_subtitles, sub_area, options, dt_box,
-                                    rec_res, ocr_loss_debug_path)
+                if not (is_retry and frame_no in recognised_frames):
+                    data['i'] = frame_no
+                    before = len(raw_subtitles)
+                    extract_subtitles(data, text_recogniser, frame, raw_subtitles, sub_area, options, dt_box,
+                                        rec_res, ocr_loss_debug_path)
+                    if len(raw_subtitles) > before:
+                        recognised_frames.add(frame_no)
                 processed_count += 1
                 progress_queue.put((frame_no, processed_count))
             except Exception as e:
@@ -162,6 +251,8 @@ def ocr_task_consumer(ocr_queue, raw_subtitle_path, sub_area, video_path, option
                 progress_queue.put(-1)
                 break
     finally:
+        # 按帧号排序（稳定排序）：备用图的结果可能晚于后续片段才产生
+        raw_subtitles.sort(key=lambda line: int(line.split('\t', 1)[0]))
         with open(raw_subtitle_path, mode='w+', encoding='utf-8') as raw_subtitle_file:
             for line in raw_subtitles:
                 raw_subtitle_file.write(line)
@@ -176,15 +267,20 @@ def ocr_task_producer(ocr_queue, task_queue, progress_queue, video_path, raw_sub
     :param video_path
     :param raw_subtitle_path
     """
-    cap = cv2.VideoCapture(video_path)
+    cap = open_video_capture(video_path)
+    sw_cap = cap if not cap.get(cv2.CAP_PROP_HW_ACCELERATION) else None
     tbar = None
     frame_count = 0
     while True:
         try:
             # 从任务队列中提取任务信息
-            total_frame_count, current_frame_no, dt_box, rec_res, total_ms, default_subtitle_area = task_queue.get(block=True)
+            task = task_queue.get(block=True)
+            total_frame_count, current_frame_no, dt_box, rec_res, total_ms, default_subtitle_area = task[:6]
+            # 可选的第7项：已截取好的字幕区域图片 (bgr, y0, x0, 视频高, 视频宽, 是否为备用图)，由GPU扫描提供
+            crop_payload = task[6] if len(task) > 6 else None
             if tbar is None:
-                tbar = tqdm(total=round(total_frame_count), position=1)
+                # 以 pythonw 启动时没有 stderr，tqdm 写入会抛异常导致生产者线程退出
+                tbar = tqdm(total=round(total_frame_count), position=1, disable=sys.stderr is None)
             # current_frame 等于-1说明所有视频帧已经读完
             if current_frame_no == -1:
                 # ocr识别队列加入结束标志，附带总帧数
@@ -195,14 +291,17 @@ def ocr_task_producer(ocr_queue, task_queue, progress_queue, video_path, raw_sub
                 tbar.update(tbar.total - tbar.n)
                 break
             tbar.update(round(current_frame_no - tbar.n))
-            # 设置当前视频帧
-            # 如果total_ms不为空，则使用了VSF提取字幕
-            if total_ms is not None:
-                cap.set(cv2.CAP_PROP_POS_MSEC, total_ms)
+            is_retry = False
+            if crop_payload is not None:
+                ret, frame = True, frame_from_crop(*crop_payload[:5])
+                is_retry = len(crop_payload) > 5 and crop_payload[5]
             else:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, current_frame_no - 1)
-            # 读取视频帧
-            ret, frame = cap.read()
+                ret, frame = read_frame(cap, current_frame_no, total_ms)
+            if not ret and cap is not sw_cap:
+                # 硬件解码读取失败时，改用软件解码重试
+                if sw_cap is None:
+                    sw_cap = cv2.VideoCapture(video_path)
+                ret, frame = read_frame(sw_cap, current_frame_no, total_ms)
             # 如果读取成功
             if ret:
                 frame_count += 1
@@ -210,11 +309,54 @@ def ocr_task_producer(ocr_queue, task_queue, progress_queue, video_path, raw_sub
                 if default_subtitle_area is not None:
                     frame = frame_preprocess(default_subtitle_area, frame)
                 # print(f"current_frame_no: {current_frame_no}")
-                ocr_queue.put((current_frame_no, frame, dt_box, rec_res))
+                ocr_queue.put((current_frame_no, frame, dt_box, rec_res, is_retry))
         except Exception as e:
             print(e)
             break
     cap.release()
+    if sw_cap is not None and sw_cap is not cap:
+        sw_cap.release()
+
+
+def open_video_capture(video_path):
+    """
+    优先使用GPU硬件解码(D3D11)打开视频，以降低跳转读取视频帧时的CPU占用
+    跳转到指定帧需从前一个关键帧开始解码，软件解码时每帧CPU开销很大
+    硬件解码不可用时回退为软件解码
+    """
+    if platform.system() == 'Windows':
+        try:
+            cap = cv2.VideoCapture(video_path, cv2.CAP_FFMPEG,
+                                   [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_D3D11])
+            if cap.isOpened():
+                return cap
+            cap.release()
+        except cv2.error:
+            pass
+    return cv2.VideoCapture(video_path)
+
+
+def frame_from_crop(img, y0, x0, frame_height, frame_width):
+    """
+    将字幕区域图片贴回与视频同尺寸的画布上，使后续坐标计算与读取整帧时一致
+    """
+    frame = np.zeros((frame_height, frame_width, 3), dtype=np.uint8)
+    h = min(img.shape[0], frame_height - y0)
+    w = min(img.shape[1], frame_width - x0)
+    frame[y0:y0 + h, x0:x0 + w] = img[:h, :w]
+    return frame
+
+
+def read_frame(cap, current_frame_no, total_ms):
+    """
+    跳转到指定位置并读取视频帧
+    """
+    # 如果total_ms不为空，则使用了VSF提取字幕
+    if total_ms is not None:
+        cap.set(cv2.CAP_PROP_POS_MSEC, total_ms)
+    else:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, current_frame_no - 1)
+    return cap.read()
 
 
 def subtitle_extract_handler(task_queue, progress_queue, video_path, raw_subtitle_path, sub_area, options):

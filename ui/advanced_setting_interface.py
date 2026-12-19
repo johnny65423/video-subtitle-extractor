@@ -13,7 +13,7 @@ from qfluentwidgets import (ScrollArea, ExpandLayout, CardWidget, SubtitleLabel,
 from backend.config import config, tr, VERSION, PROJECT_HOME_URL, PROJECT_ISSUES_URL, PROJECT_RELEASES_URL
 from backend.tools.version_service import VersionService
 from backend.tools.concurrent import TaskExecutor
-from backend.tools.constant import VideoSubFinderDecoder
+from backend.tools.constant import VideoSubFinderDecoder, SubtitleScanner
 
 class AdvancedSettingInterface(ScrollArea):
     """高级设置页面"""
@@ -59,6 +59,7 @@ class AdvancedSettingInterface(ScrollArea):
         self.advanced_group.addSettingCard(self.check_update_on_startup)
         self.expandLayout.addWidget(self.advanced_group)
 
+        self.video_sub_finder_group.addSettingCard(self.subtitle_scanner)
         self.video_sub_finder_group.addSettingCard(self.video_sub_finder_cpu_cores)
         self.video_sub_finder_group.addSettingCard(self.video_sub_finder_decoder)
         self.expandLayout.addWidget(self.video_sub_finder_group)
@@ -191,6 +192,15 @@ class AdvancedSettingInterface(ScrollArea):
             title=tr["Setting"]["CheckUpdateOnStartup"],
             content=tr["Setting"]["CheckUpdateOnStartupDesc"],
             parent=self.advanced_group
+        )
+        # 字幕帧扫描方式：VideoSubFinder 或 GPU
+        self.subtitle_scanner = ComboBoxSettingCard(
+            configItem=config.subtitleScanner,
+            icon=FluentIcon.SEARCH,
+            title=tr["Setting"]["SubtitleScanner"],
+            content=tr["Setting"]["SubtitleScannerDesc"],
+            texts=[item.value for item in SubtitleScanner],
+            parent=self.video_sub_finder_group
         )
         # VideoSubFinder CPU核心数
         self.video_sub_finder_cpu_cores = RangeSettingCard(

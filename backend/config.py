@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 from qfluentwidgets import (qconfig, ConfigItem, QConfig, OptionsValidator, BoolValidator, OptionsConfigItem, 
                             EnumSerializer, RangeValidator, RangeConfigItem, ConfigValidator)
-from backend.tools.constant import SubtitleArea, VideoSubFinderDecoder
+from backend.tools.constant import SubtitleArea, VideoSubFinderDecoder, SubtitleScanner
 import configparser
 
 # 项目版本号
@@ -96,6 +96,8 @@ class Config(QConfig):
     videoSubFinderCpuCores = RangeConfigItem("Main", "VideoSubFinderCpuCores", 0, RangeValidator(0, os.cpu_count()))
     # VideoSubFinder 视频解码组件
     videoSubFinderDecoder = OptionsConfigItem("Main", "VideoSubFinderDecoder", VideoSubFinderDecoder.OPENCV, OptionsValidator(VideoSubFinderDecoder), EnumSerializer(VideoSubFinderDecoder))
+    # 字幕帧扫描方式：VideoSubFinder 或 GPU 硬件解码扫描
+    subtitleScanner = OptionsConfigItem("Main", "SubtitleScanner", SubtitleScanner.VIDEO_SUB_FINDER, OptionsValidator(SubtitleScanner), EnumSerializer(SubtitleScanner))
 
 CONFIG_FILE = 'config/config.json'
 config = Config()
