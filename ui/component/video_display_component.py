@@ -8,6 +8,7 @@ from qfluentwidgets import qconfig, CardWidget, HollowHandleStyle, RoundMenu
 
 from backend.config import config, tr
 from backend.bean.subtitle_area import SubtitleArea
+from ui.component.preview_control_bar import PreviewControlBar
 
 class VideoDisplayComponent(QWidget):
     """视频显示组件，包含视频预览和选择框功能"""
@@ -15,6 +16,7 @@ class VideoDisplayComponent(QWidget):
     # 定义信号
     selections_changed = Signal(list)  # 选择框变化信号
     ab_sections_changed = Signal(list)  # AB分区变化信号
+    ocr_test_requested = Signal()  # 请求对当前画面做字幕提取测试
     
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -158,6 +160,14 @@ class VideoDisplayComponent(QWidget):
         control_layout.setContentsMargins(8, 8, 8, 8)
         control_layout.addWidget(self.video_slider)
         
+        # 时间显示与跳转控制列
+        self.control_bar = PreviewControlBar(self)
+        self.control_bar.step_requested.connect(self.step_by_time)
+        self.control_bar.ocr_test_requested.connect(self.ocr_test_requested)
+        self.video_slider.valueChanged.connect(self.update_time_display)
+        self.video_slider.rangeChanged.connect(self.update_time_display)
+        control_layout.addWidget(self.control_bar)
+        
         control_container.setLayout(control_layout)
         control_container.setStyleSheet("""
             background-color: black;
@@ -184,11 +194,11 @@ class VideoDisplayComponent(QWidget):
 
         # 添加左右键控制slider的快捷键
         self.shortcut_right = QShortcut(QtGui.QKeySequence(Qt.Key_Right), self)
-        self.shortcut_right.activated.connect(lambda: self.__adjust_slider_value(self.fps))
+        self.shortcut_right.activated.connect(lambda: self.step_by_time(1))
         self.shortcut_right.setContext(Qt.ApplicationShortcut)
         
         self.shortcut_left = QShortcut(QtGui.QKeySequence(Qt.Key_Left), self)
-        self.shortcut_left.activated.connect(lambda: self.__adjust_slider_value(-self.fps))
+        self.shortcut_left.activated.connect(lambda: self.step_by_time(-1))
         self.shortcut_left.setContext(Qt.ApplicationShortcut)
         
         # 添加Ctrl+左右键控制slider的快捷键
@@ -208,6 +218,18 @@ class VideoDisplayComponent(QWidget):
         self.shortcut_shift_left = QShortcut(QtGui.QKeySequence("Shift+Left"), self)
         self.shortcut_shift_left.activated.connect(lambda: self.__adjust_slider_value(-1))
         self.shortcut_shift_left.setContext(Qt.ApplicationShortcut)
+
+    def step_by_time(self, direction):
+        """按控制列设定的秒数前后跳转"""
+        frames = max(1, round(self.control_bar.step_seconds * (self.fps or 30)))
+        self.__adjust_slider_value(direction * frames)
+
+    def update_time_display(self, *_):
+        """按滑块位置更新时间显示, 按固定帧率换算"""
+        if not self.frame_width or not self.fps:
+            return
+        self.control_bar.set_time(self.video_slider.value() / self.fps,
+                                  self.video_slider.maximum() / self.fps)
 
     def update_video_display(self, frame, draw_selection=True):
         """更新视频显示"""

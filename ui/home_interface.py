@@ -4,6 +4,7 @@ import threading
 import multiprocessing
 import time
 import traceback
+from concurrent.futures import ProcessPoolExecutor
 from PySide6.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout
 from PySide6.QtCore import Slot, QRect, Signal
 from PySide6.QtGui import QTextCharFormat, QColor
@@ -17,11 +18,14 @@ from ui.icon.my_fluent_icon import MyFluentIcon
 from backend.config import config, tr
 from backend.tools.subtitle_extractor_remote_call import SubtitleExtractorRemoteCall
 from backend.tools.process_manager import ProcessManager
+from backend.tools.ocr_test import recognise_frame
+from backend.tools.constant import SubtitleScanner
 
 class HomeInterface(QWidget):
     progress_signal = Signal(int, int, int, bool, int) 
     append_log_signal = Signal(list)
     task_error_signal = Signal(object)
+    ocr_test_done_signal = Signal(object)
     def __init__(self, parent=None):
         super().__init__(parent=parent)
         self.setObjectName("HomeInterface")
@@ -33,6 +37,8 @@ class HomeInterface(QWidget):
         self.frame_count = None
         self.frame_width = None
         self.frame_height = None
+        self.current_frame = None  # 预览中显示的原始画面
+        self.ocr_test_executor = None  # 字幕提取测试的子进程, 首次使用时创建
         self.se = None  # 后台字幕提取器
 
         # 添加自动滚动控制标志
@@ -50,6 +56,9 @@ class HomeInterface(QWidget):
         self.task_error_signal.connect(self.on_task_error)
         self.frame_reader.frame_ready.connect(self.on_frame_ready)
         QtWidgets.QApplication.instance().aboutToQuit.connect(self.frame_reader.stop)
+        self.ocr_test_done_signal.connect(self.on_ocr_test_done)
+        self.video_display_component.ocr_test_requested.connect(self.test_current_frame)
+        QtWidgets.QApplication.instance().aboutToQuit.connect(self.close_ocr_test)
         print(tr['Main']['AcceleratorWarning'])
 
     def __init_widgets(self):
@@ -75,7 +84,7 @@ class HomeInterface(QWidget):
         
         # 输出文本区域
         self.output_text = PlainTextEdit()
-        self.output_text.setMinimumHeight(150)
+        self.output_text.setMinimumHeight(90)
         self.output_text.setReadOnly(True)
         self.output_text.document().setDocumentMargin(10)
         # 连接滚动条值变化信号
@@ -160,6 +169,66 @@ class HomeInterface(QWidget):
             # 更新预览图像
             self.update_preview(frame)
 
+    def test_current_frame(self):
+        """对预览中的当前画面做一次字幕提取测试"""
+        messages = tr['SubtitleExtractorGUI']
+        if self.running_task:
+            self.append_output(messages['TestWhileRunning'])
+            return
+        if self.current_frame is None:
+            self.append_output(messages['OpenVideoFirst'])
+            return
+        component = self.video_display_component
+        # 与正式提取一致, 只使用第一个选区
+        areas = component.preview_coordinates_to_video_coordinates(component.selection_rects[:1])
+        if not areas:
+            self.append_output(messages['SelectSubtitleArea'].format(self.video_path))
+            return
+        settings = {
+            'language': config.language.value,
+            'mode': config.mode.value,
+            'hardware_acceleration': config.hardwareAcceleration.value,
+            'small_text_enhance': config.subtitleScanner.value == SubtitleScanner.GPU,
+            'drop_score': config.dropScore.value / 100.0,
+            'sub_area_deviation_rate': config.subtitleAreaDeviationRate.value / 100.0,
+            'convert_to_traditional': config.language.value == 'ch' and config.convertToTraditional.value,
+        }
+        component.control_bar.ocr_test_button.setEnabled(False)
+        self.append_output(messages['TestingCurrentFrame'].format(component.control_bar.time_label.text()))
+        try:
+            if self.ocr_test_executor is None:
+                self.ocr_test_executor = ProcessPoolExecutor(
+                    max_workers=1, mp_context=multiprocessing.get_context('spawn'))
+            future = self.ocr_test_executor.submit(recognise_frame, self.current_frame, areas[0], settings)
+            future.add_done_callback(self.ocr_test_done_signal.emit)
+        except Exception as e:
+            component.control_bar.ocr_test_button.setEnabled(True)
+            self.close_ocr_test()
+            self.append_output(f"Error: {e}")
+
+    @Slot(object)
+    def on_ocr_test_done(self, future):
+        self.video_display_component.control_bar.ocr_test_button.setEnabled(True)
+        if future.cancelled():
+            return
+        try:
+            texts, details = future.result()
+        except Exception as e:
+            # 子进程异常后丢弃, 下次重新创建
+            self.close_ocr_test()
+            self.append_output(f"Error: {e}")
+            return
+        if details:
+            self.append_output(details)
+        result = ' '.join(texts) if texts else tr['SubtitleExtractorGUI']['TestNoSubtitle']
+        self.append_output(tr['SubtitleExtractorGUI']['TestResult'].format(result))
+
+    def close_ocr_test(self):
+        """结束测试子进程, 释放模型占用的内存和显存"""
+        if self.ocr_test_executor is not None:
+            self.ocr_test_executor.shutdown(wait=False, cancel_futures=True)
+            self.ocr_test_executor = None
+
     def ab_sections_changed(self, ab_sections):
         get_current_task_index = self.task_list_component.get_current_task_index()
         if get_current_task_index == -1:
@@ -226,6 +295,7 @@ class HomeInterface(QWidget):
             self.task_list_component.select_task(0)
 
     def update_preview(self, frame):
+        self.current_frame = frame
         # 先缩放图像
         resized_frame = self._img_resize(frame)
 
@@ -323,6 +393,8 @@ class HomeInterface(QWidget):
             
             self.run_button.setVisible(False)
             self.stop_button.setVisible(True)
+            # 正式提取前释放测试用的模型
+            self.close_ocr_test()
             # 开启后台线程处理视频
             def task():
                 self.running_task = True
@@ -575,6 +647,7 @@ class HomeInterface(QWidget):
         self.update_preview(frame)
         self.video_slider.setMaximum(self.frame_count)
         self.video_slider.setValue(1)
+        self.video_display_component.update_time_display()
         self.video_display_component.set_dragger_enabled(True)
         return True
         self.video_slider.setMaximum(self.frame_count)

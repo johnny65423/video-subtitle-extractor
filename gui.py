@@ -109,10 +109,12 @@ class SubtitleExtractorGUI(FluentWindow):
     def save_window_position(self):
         """保存窗口位置到配置文件"""
         # 保存窗口位置和大小
-        config.set(config.windowX, self.x())
-        config.set(config.windowY, self.y())
-        config.set(config.windowW, self.width())
-        config.set(config.windowH, self.height())
+        # 最大化时保存还原后的尺寸
+        rect = self.normalGeometry() if self.isMaximized() else self.geometry()
+        config.set(config.windowX, rect.x())
+        config.set(config.windowY, rect.y())
+        config.set(config.windowW, rect.width())
+        config.set(config.windowH, rect.height())
 
     def update_progress(self):
         # 定时器轮询更新进度（现在更新到视频滑块上）
@@ -181,6 +183,8 @@ if __name__ == '__main__':
     window.setWindowOpacity(0.0)
     window.show()
     window.load_window_position()
+    # 默认以全屏(最大化)打开, 还原时回到上次的尺寸
+    window.showMaximized()
     # 使用动画效果逐渐显示窗口
     animation = QtCore.QPropertyAnimation(window, b"windowOpacity")
     animation.setDuration(300)  # 300毫秒的动画
