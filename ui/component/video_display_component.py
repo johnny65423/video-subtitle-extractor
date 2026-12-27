@@ -48,6 +48,12 @@ class VideoDisplayComponent(QWidget):
         if self.screen_width // 2 < 960:
             self.video_preview_width = 640
             self.video_preview_height = self.video_preview_width * 9 // 16
+        
+        # 预览画面的渲染分辨率, 与控件最小尺寸分开, 避免撑大界面
+        self.render_width = 1280
+        self.render_height = 720
+        # 画在渲染图上的线条等按此倍数放大, 使屏幕上的粗细保持不变
+        self.render_scale = self.render_width / self.video_preview_width
             
         # 视频相关参数
         self.frame_width = None
@@ -208,8 +214,8 @@ class VideoDisplayComponent(QWidget):
         if frame is None:
             return
 
-        # 调整视频帧大小以适应视频预览区域
-        frame = cv2.resize(frame, (self.video_preview_width, self.video_preview_height))
+        # 调整视频帧大小以适应渲染分辨率
+        frame = cv2.resize(frame, (self.render_width, self.render_height))
         # 将 OpenCV 帧（BGR 格式）转换为 QImage 并显示在 QLabel 上
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         h, w, ch = rgb_frame.shape
@@ -230,7 +236,7 @@ class VideoDisplayComponent(QWidget):
         rect = QRectF(0, 0, pix.width(), pix.height())
         
         # 手动创建只有左上和右上圆角的路径
-        radius = 8
+        radius = 8 * self.render_scale
         path.moveTo(radius, 0)
         path.lineTo(pix.width() - radius, 0)
         path.arcTo(pix.width() - radius * 2, 0, radius * 2, radius * 2, 90, -90)
@@ -310,7 +316,7 @@ class VideoDisplayComponent(QWidget):
                     else:
                         # 非活动选区使用黄色
                         pen = QtGui.QPen(QtGui.QColor(255, 255, 0))
-                pen.setWidth(2)
+                pen.setWidthF(2 * self.render_scale)
                 painter.setPen(pen)
                 
                 # 将比例坐标转换为像素坐标
@@ -327,7 +333,7 @@ class VideoDisplayComponent(QWidget):
             # 如果正在绘制新选区，也绘制它
             if self.is_drawing and not self.selection_rect.is_empty():
                 pen = QtGui.QPen(QtGui.QColor(0, 255, 0))  # 绿色
-                pen.setWidth(2)
+                pen.setWidthF(2 * self.render_scale)
                 painter.setPen(pen)
                 
                 # 将比例坐标转换为像素坐标
@@ -345,7 +351,7 @@ class VideoDisplayComponent(QWidget):
         total_frames = self.video_slider.maximum()
         if total_frames > 0 and self.ab_sections:
             # 在视频显示区域下方5像素处绘制AB分区标记
-            ab_rect_height = 5
+            ab_rect_height = round(5 * self.render_scale)
             ab_rect_y = pixmap_copy.height() - ab_rect_height
             
             # 设置半透明白色画刷
@@ -353,8 +359,8 @@ class VideoDisplayComponent(QWidget):
             painter.setBrush(QtGui.QColor(255, 255, 255, 128))  # 半透明白色
             
             # 计算可用宽度（考虑左右边距）
-            left_margin = 15
-            right_margin = 15
+            left_margin = round(15 * self.render_scale)
+            right_margin = round(15 * self.render_scale)
             available_width = pixmap_copy.width() - left_margin - right_margin
             
             for section_range in self.ab_sections:
@@ -371,14 +377,14 @@ class VideoDisplayComponent(QWidget):
             if section_range is None:
                 continue
             # 在视频显示区域下方2像素处绘制AB分区标记
-            ab_rect_height = 2
+            ab_rect_height = round(2 * self.render_scale)
             ab_rect_y = pixmap_copy.height() - ab_rect_height
             # 设置半透明色画刷
             painter.setPen(Qt.NoPen)
             painter.setBrush(QtGui.QColor(100, 180, 255, 180))  # 半透明黄色
              # 计算可用宽度（考虑左右边距）
-            left_margin = 15
-            right_margin = 15
+            left_margin = round(15 * self.render_scale)
+            right_margin = round(15 * self.render_scale)
             available_width = pixmap_copy.width() - left_margin - right_margin
             # 计算相对位置
             start_x = left_margin + int((section_range.start / total_frames) * available_width)
@@ -390,8 +396,8 @@ class VideoDisplayComponent(QWidget):
         # 绘制current_ab_start的高亮竖线
         if self.current_ab_start >= 0 and total_frames > 0:
             # 计算可用宽度（考虑左右边距）
-            left_margin = 15
-            right_margin = 15
+            left_margin = round(15 * self.render_scale)
+            right_margin = round(15 * self.render_scale)
             available_width = pixmap_copy.width() - left_margin - right_margin
             
             # 计算current_ab_start的相对位置
@@ -399,11 +405,11 @@ class VideoDisplayComponent(QWidget):
             
             # 设置高亮白色画笔
             pen = QtGui.QPen(QtGui.QColor(255, 255, 255))  # 纯白色
-            pen.setWidth(2)
+            pen.setWidthF(2 * self.render_scale)
             painter.setPen(pen)
             
             # 绘制高亮竖线，高度为5像素
-            ab_line_height = 5
+            ab_line_height = round(5 * self.render_scale)
             ab_line_y = pixmap_copy.height() - ab_line_height
             painter.drawLine(start_x, ab_line_y, start_x, pixmap_copy.height())
         

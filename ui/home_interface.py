@@ -11,6 +11,7 @@ from PySide6 import QtWidgets
 from qfluentwidgets import (PushButton, CardWidget, PlainTextEdit, FluentIcon)
 from ui.setting_interface import SettingInterface
 from ui.component.video_display_component import VideoDisplayComponent
+from ui.component.frame_reader import FrameReader
 from ui.component.task_list_component import TaskListComponent, TaskStatus, TaskOptions
 from ui.icon.my_fluent_icon import MyFluentIcon
 from backend.config import config, tr
@@ -26,7 +27,8 @@ class HomeInterface(QWidget):
         self.setObjectName("HomeInterface")
         # 初始化一些变量
         self.video_path = None
-        self.video_cap = None
+        # 预览帧在后台线程解码, 避免拖动滑块时界面卡顿
+        self.frame_reader = FrameReader(self)
         self.fps = None
         self.frame_count = None
         self.frame_width = None
@@ -46,6 +48,8 @@ class HomeInterface(QWidget):
         self.progress_signal.connect(self.update_progress)
         self.append_log_signal.connect(self.append_log)
         self.task_error_signal.connect(self.on_task_error)
+        self.frame_reader.frame_ready.connect(self.on_frame_ready)
+        QtWidgets.QApplication.instance().aboutToQuit.connect(self.frame_reader.stop)
         print(tr['Main']['AcceleratorWarning'])
 
     def __init_widgets(self):
@@ -147,13 +151,14 @@ class HomeInterface(QWidget):
 
     
     def slider_changed(self, value):
-        if self.video_cap is not None and self.video_cap.isOpened():
-            frame_no = self.video_slider.value()
-            self.video_cap.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
-            ret, frame = self.video_cap.read()
-            if ret:
-                # 更新预览图像
-                self.update_preview(frame)
+        self.frame_reader.request(value)
+
+    @Slot(int, int, object)
+    def on_frame_ready(self, generation, frame_no, frame):
+        # 丢弃切换视频前遗留的帧
+        if self.frame_reader.is_current(generation):
+            # 更新预览图像
+            self.update_preview(frame)
 
     def ab_sections_changed(self, ab_sections):
         get_current_task_index = self.task_list_component.get_current_task_index()
@@ -240,8 +245,8 @@ class HomeInterface(QWidget):
     def _img_resize(self, image):
         height, width = image.shape[:2]
         
-        video_preview_width = self.video_display_component.video_preview_width
-        video_preview_height = self.video_display_component.video_preview_height
+        video_preview_width = self.video_display_component.render_width
+        video_preview_height = self.video_display_component.render_height
         # 计算等比缩放后的尺寸
         target_ratio = video_preview_width / video_preview_height
         image_ratio = width / height
@@ -382,9 +387,7 @@ class HomeInterface(QWidget):
                                 self.task_list_component.update_task_status(self.current_processing_task_index, TaskStatus.FAILED)
                             break
                         finally:
-                            if self.video_cap:
-                                self.video_cap.release()
-                                self.video_cap = None
+                            self.frame_reader.detach()
                             time.sleep(1)
                 finally:
                     self.running_task = False
@@ -556,19 +559,18 @@ class HomeInterface(QWidget):
 
     def load_video(self, video_path):
         self.video_path = video_path
-        if self.video_cap:
-            self.video_cap.release()
-            self.video_cap = None
-        self.video_cap = cv2.VideoCapture(self.video_path)
-        if not self.video_cap.isOpened():
-            return False
-        ret, frame = self.video_cap.read()
+        self.frame_reader.detach()
+        video_cap = cv2.VideoCapture(self.video_path)
+        ret, frame = video_cap.read()
         if not ret:
+            video_cap.release()
             return False
-        self.frame_count = int(self.video_cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        self.frame_height = int(self.video_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        self.frame_width = int(self.video_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        self.fps = self.video_cap.get(cv2.CAP_PROP_FPS)
+        self.frame_count = int(video_cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        self.frame_height = int(video_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        self.frame_width = int(video_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        self.fps = video_cap.get(cv2.CAP_PROP_FPS)
+        # 之后只由 frame_reader 访问 video_cap
+        self.frame_reader.attach(video_cap, 1)
         
         self.update_preview(frame)
         self.video_slider.setMaximum(self.frame_count)
@@ -615,9 +617,7 @@ class HomeInterface(QWidget):
             self.video_display_component.ab_sections_changed.disconnect(self.ab_sections_changed)
             self.video_display_component.selections_changed.disconnect(self.selections_changed)
             # 释放视频资源
-            if self.video_cap:
-                self.video_cap.release()
-                self.video_cap = None
+            self.frame_reader.stop()
                 
             # 确保所有子进程都已终止
             ProcessManager.instance().terminate_all()
