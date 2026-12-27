@@ -30,6 +30,12 @@ class SubtitleScanner(Enum):
     VIDEO_SUB_FINDER = "VideoSubFinder"
     GPU = "GPU"
 
+
+# GPU扫描的文字遮罩门槛：依影片宽度等比换算，或直接使用绝对像素
+class ScanThresholdMode(Enum):
+    RELATIVE = "Relative"
+    ABSOLUTE = "Absolute"
+
 BGR_COLOR_GREEN = (0, 0xff, 0)
 BGR_COLOR_BLUE = (0xff, 0, 0)
 BGR_COLOR_RED = (0, 0, 0xff)

@@ -13,7 +13,7 @@ from qfluentwidgets import (ScrollArea, ExpandLayout, CardWidget, SubtitleLabel,
 from backend.config import config, tr, VERSION, PROJECT_HOME_URL, PROJECT_ISSUES_URL, PROJECT_RELEASES_URL
 from backend.tools.version_service import VersionService
 from backend.tools.concurrent import TaskExecutor
-from backend.tools.constant import VideoSubFinderDecoder, SubtitleScanner
+from backend.tools.constant import VideoSubFinderDecoder, SubtitleScanner, ScanThresholdMode
 
 class AdvancedSettingInterface(ScrollArea):
     """高级设置页面"""
@@ -60,6 +60,7 @@ class AdvancedSettingInterface(ScrollArea):
         self.expandLayout.addWidget(self.advanced_group)
 
         self.video_sub_finder_group.addSettingCard(self.subtitle_scanner)
+        self.video_sub_finder_group.addSettingCard(self.scan_threshold_mode)
         self.video_sub_finder_group.addSettingCard(self.video_sub_finder_cpu_cores)
         self.video_sub_finder_group.addSettingCard(self.video_sub_finder_decoder)
         self.expandLayout.addWidget(self.video_sub_finder_group)
@@ -200,6 +201,15 @@ class AdvancedSettingInterface(ScrollArea):
             title=tr["Setting"]["SubtitleScanner"],
             content=tr["Setting"]["SubtitleScannerDesc"],
             texts=[item.value for item in SubtitleScanner],
+            parent=self.video_sub_finder_group
+        )
+        # GPU扫描的像素门槛：依影片宽度等比换算，或使用绝对像素
+        self.scan_threshold_mode = ComboBoxSettingCard(
+            configItem=config.scanThresholdMode,
+            icon=FluentIcon.ZOOM,
+            title=tr["Setting"]["ScanThresholdMode"],
+            content=tr["Setting"]["ScanThresholdModeDesc"],
+            texts=[tr["Setting"]["ScanThresholdRelative"], tr["Setting"]["ScanThresholdAbsolute"]],
             parent=self.video_sub_finder_group
         )
         # VideoSubFinder CPU核心数

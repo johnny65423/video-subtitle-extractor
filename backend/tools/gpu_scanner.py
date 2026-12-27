@@ -19,17 +19,21 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-# 文字遮罩参数
+# 文字遮罩参数（像素门槛以 REFERENCE_WIDTH 宽、遮罩为半分辨率的画面为基准，其他分辨率由 scale 换算）
+REFERENCE_WIDTH = 640
 BRIGHT = 190            # 字幕文字亮度下限
 DARK = 80               # 描边亮度上限
 MIN_TEXT_PIXELS = 150   # 半分辨率遮罩中，至少这么多像素才视为有字幕
 CHANGE_RATIO = 0.35     # 遮罩与片段参考遮罩的差异比例超过此值视为换句
 MIN_CHANGE_PIXELS = 120 # 换句时变化的像素数至少要这么多，避免小遮罩上的微小变动被当成换句
-SMALL_TEXT_PIXELS = 80  # 像素数介于此值与 MIN_TEXT_PIXELS 之间的小字幕（如「一 二」），需集中在水平置中的一小块才算字幕
+SMALL_TEXT_PIXELS = 15  # 像素数介于此值与 MIN_TEXT_PIXELS 之间的小字幕（如「看看」「在這裡嗎？」），需集中在水平置中的一小块才算字幕
 SMALL_TEXT_MAX_CENTER_OFFSET = 0.15  # 小字幕水平中心偏离画面中央的最大比例
-SMALL_TEXT_MAX_WIDTH = 0.3           # 小字幕占区域宽度的最大比例
+SMALL_TEXT_WIDE_PIXELS = 60          # 小字幕像素数达到此值时不再限制宽度，只要求置中（背景有纹理时遮罩会被拉宽）
+SMALL_TEXT_CLUSTER_GAP = 0.05        # 水平方向相邻像素间隔超过此比例（占区域宽度）即视为不同群聚
+SMALL_TEXT_MAX_WIDTH = 0.7           # 小字幕占区域宽度的最大比例（细字体的整句字幕像素数也不多，宽度不能压太窄）
 SAMPLE_OFFSET = 3       # 片段开始后第几帧拿去 OCR（避开淡入），同时也是片段的最短帧数
 RETRY_OFFSET = 15       # 片段持续超过这么多帧时，再取第 RETRY_OFFSET+1 帧作为备用：第一张辨识不出文字时改用它（背景变化后可能就辨识得出）
+THICK_SIZE = 5          # 半分辨率遮罩中，亮区能容下此边长的方块就视为粗大亮块而非笔画
 STABLE_FRAMES = 3       # 只保留连续这么多帧都出现的遮罩像素：字幕显示期间静止，移动的背景杂讯会被滤掉
 
 CUVID_DECODERS = {
@@ -93,16 +97,49 @@ def is_small_centered_text(mask):
     if len(xs) == 0:
         return False
     w = mask.shape[1]
+    # 背景的高光边缘等杂讯会散落在各处并拉偏整体重心，只取像素最多的水平群聚（字幕笔画彼此相邻）来判断
+    xs = np.sort(xs)
+    splits = np.nonzero(np.diff(xs) > SMALL_TEXT_CLUSTER_GAP * w)[0] + 1
+    xs = max(np.split(xs, splits), key=len)
+    if len(xs) < SMALL_TEXT_PIXELS:
+        return False
     x_lo, x_hi = np.percentile(xs, (5, 95))
     center = (x_lo + x_hi) / 2 / w
-    return abs(center - 0.5) <= SMALL_TEXT_MAX_CENTER_OFFSET and (x_hi - x_lo) / w <= SMALL_TEXT_MAX_WIDTH
+    if abs(center - 0.5) > SMALL_TEXT_MAX_CENTER_OFFSET:
+        return False
+    return len(xs) >= SMALL_TEXT_WIDE_PIXELS or (x_hi - x_lo) / w <= SMALL_TEXT_MAX_WIDTH
 
 
-def text_mask(y):
-    small = cv2.resize(y, (y.shape[1] // 2, y.shape[0] // 2), interpolation=cv2.INTER_AREA)
-    bright = small >= BRIGHT
-    dark = cv2.dilate((small <= DARK).astype(np.uint8), np.ones((3, 3), np.uint8), iterations=2).astype(bool)
-    return bright & dark
+def text_mask(y, inner=None, scale=1.0):
+    """
+    :param inner (y0, y1, x0, x1) 只保留此范围（原图像素坐标）内的遮罩，None 表示整张图
+    :param scale 影片宽度相对 REFERENCE_WIDTH 的倍数：遮罩以 2*scale 倍缩小，使 1080p 等高分辨率影片
+           缩小后的笔画粗细与像素数和基准分辨率相当，各项像素门槛才能通用。1.0 为不换算（绝对像素）
+    """
+    factor = max(1.0, 2 * scale)
+    th, tw = max(1, round(y.shape[0] / factor)), max(1, round(y.shape[1] / factor))
+    small = cv2.resize(y, (tw, th), interpolation=cv2.INTER_AREA)
+    # 亮度用区块取最大值缩小：细笔画经面积平均后亮度会被稀释到门槛以下
+    k = max(2, round(factor))
+    peak = cv2.resize(cv2.dilate(y, np.ones((k, k), np.uint8)), (tw, th), interpolation=cv2.INTER_NEAREST)
+    bright = peak >= BRIGHT
+    # 字幕笔画很细，大块亮区（白衣服、天空、墙面）不是字幕：开运算找出粗大亮块（及其边缘）并排除，
+    # 避免它们与暗背景的交界被当成文字，把遮罩的范围与重心拉偏
+    thick = cv2.morphologyEx(bright.astype(np.uint8), cv2.MORPH_OPEN, np.ones((THICK_SIZE, THICK_SIZE), np.uint8))
+    bright &= ~cv2.dilate(thick, np.ones((3, 3), np.uint8)).astype(bool)
+    if scale > 1.0:
+        # 高分辨率下描边只有几个像素宽，面积平均后会被周围亮色稀释到门槛以上，同样改用区块最小值
+        low = cv2.resize(cv2.erode(y, np.ones((k, k), np.uint8)), (tw, th), interpolation=cv2.INTER_NEAREST)
+    else:
+        low = small
+    dark = cv2.dilate((low <= DARK).astype(np.uint8), np.ones((3, 3), np.uint8), iterations=2).astype(bool)
+    mask = bright & dark
+    if inner is not None:
+        iy0, iy1, ix0, ix1 = (int(v / factor) for v in inner)
+        limited = np.zeros_like(mask)
+        limited[iy0:iy1, ix0:ix1] = mask[iy0:iy1, ix0:ix1]
+        mask = limited
+    return mask
 
 
 class GpuSubtitleScanner:
@@ -116,14 +153,16 @@ class GpuSubtitleScanner:
     :param on_progress(frame_index) 进度回调
     :param on_process_start(popen) ffmpeg 启动后回调，用于登记以便停止任务时结束进程
     :param margin 字幕区域向外多截取的像素，与 OCR 时裁剪的边距一致，让边距内是真实画面
+    :param scale 文字遮罩的缩放倍数（影片宽度 / REFERENCE_WIDTH），见 text_mask；1.0 表示以绝对像素判断
     """
 
     def __init__(self, video_path, sub_area, frame_width, frame_height,
-                 on_sample, on_progress=None, on_process_start=None, margin=0):
+                 on_sample, on_progress=None, on_process_start=None, margin=0, scale=1.0):
         self.video_path = video_path
         self.frame_width = int(frame_width)
         self.frame_height = int(frame_height)
         self.on_sample = on_sample
+        self.scale = scale
         self.on_progress = on_progress
         self.on_process_start = on_process_start
         y0 = max(0, int(sub_area.ymin) - margin)
@@ -138,6 +177,9 @@ class GpuSubtitleScanner:
         if y1 - y0 < 4 or x1 - x0 < 4:
             raise ValueError('subtitle area too small')
         self.box = (y0, y1, x0, x1)
+        # 字幕区域本身（扣除 margin）在裁剪图中的范围，遮罩只在此范围内计算，避免边距内的水印等杂物干扰判断
+        self.inner = (max(0, int(sub_area.ymin) - y0), min(y1 - y0, int(sub_area.ymax) - y0),
+                      max(0, int(sub_area.xmin) - x0), min(x1 - x0, int(sub_area.xmax) - x0))
         self.decoder_mode = None
         self.stopped = False
 
@@ -202,7 +244,7 @@ class GpuSubtitleScanner:
                 idx += 1
                 nv12 = np.frombuffer(buf, np.uint8)
                 y = nv12[:w * h].reshape(h, w)
-                raw_mask = text_mask(y)
+                raw_mask = text_mask(y, self.inner, self.scale)
                 recent.append(raw_mask)
                 if len(recent) > STABLE_FRAMES:
                     recent.pop(0)

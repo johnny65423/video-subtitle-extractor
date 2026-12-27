@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 from qfluentwidgets import (qconfig, ConfigItem, QConfig, OptionsValidator, BoolValidator, OptionsConfigItem, 
                             EnumSerializer, RangeValidator, RangeConfigItem, ConfigValidator)
-from backend.tools.constant import SubtitleArea, VideoSubFinderDecoder, SubtitleScanner
+from backend.tools.constant import SubtitleArea, VideoSubFinderDecoder, SubtitleScanner, ScanThresholdMode
 import configparser
 
 # 项目版本号
@@ -100,6 +100,8 @@ class Config(QConfig):
     videoSubFinderDecoder = OptionsConfigItem("Main", "VideoSubFinderDecoder", VideoSubFinderDecoder.OPENCV, OptionsValidator(VideoSubFinderDecoder), EnumSerializer(VideoSubFinderDecoder))
     # 字幕帧扫描方式：VideoSubFinder 或 GPU 硬件解码扫描
     subtitleScanner = OptionsConfigItem("Main", "SubtitleScanner", SubtitleScanner.VIDEO_SUB_FINDER, OptionsValidator(SubtitleScanner), EnumSerializer(SubtitleScanner))
+    # GPU扫描的像素门槛：依影片宽度等比换算（相对）或直接使用绝对像素
+    scanThresholdMode = OptionsConfigItem("Main", "ScanThresholdMode", ScanThresholdMode.RELATIVE, OptionsValidator(ScanThresholdMode), EnumSerializer(ScanThresholdMode))
 
 CONFIG_FILE = 'config/config.json'
 config = Config()

@@ -412,7 +412,7 @@ class SubtitleExtractor:
         产生与VideoSubFinder相同格式的时间轴文件(raw_vsf.srt)，后续沿用VSF的字幕生成流程
         :return 是否成功（失败时由调用方改用VideoSubFinder）
         """
-        from backend.tools.gpu_scanner import GpuSubtitleScanner
+        from backend.tools.gpu_scanner import GpuSubtitleScanner, REFERENCE_WIDTH
         if self.video_cap:
             self.video_cap.release()
             self.video_cap = None
@@ -449,8 +449,12 @@ class SubtitleExtractor:
             # 与 OCR 裁剪字幕区域时的边距一致（见 subtitle_ocr.predict_in_sub_area）
             margin = 16 + int(config.subtitleAreaDeviationRate.value / 100.0
                               * max(self.sub_area.width, self.sub_area.height))
+            # 相对模式：遮罩的像素门槛以 REFERENCE_WIDTH 宽的画面为基准，依影片宽度等比换算
+            scale = 1.0
+            if config.scanThresholdMode.value == ScanThresholdMode.RELATIVE:
+                scale = max(1.0, self.frame_width / REFERENCE_WIDTH)
             scanner = GpuSubtitleScanner(self.video_path, self.sub_area, self.frame_width, self.frame_height,
-                                         on_sample, on_progress, on_process_start, margin=margin)
+                                         on_sample, on_progress, on_process_start, margin=margin, scale=scale)
             segments = scanner.scan(use_gpu=self.hardware_accelerator.has_cuda())
         except Exception as e:
             self.append_output(tr['Main']['GpuScanFailed'].format(e))
