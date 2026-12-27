@@ -6,7 +6,7 @@ import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor
 from PySide6.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout
-from PySide6.QtCore import Slot, QRect, Signal
+from PySide6.QtCore import Qt, Slot, QRect, Signal
 from PySide6.QtGui import QTextCharFormat, QColor
 from PySide6 import QtWidgets
 from qfluentwidgets import (PushButton, CardWidget, PlainTextEdit, FluentIcon)
@@ -58,6 +58,8 @@ class HomeInterface(QWidget):
         QtWidgets.QApplication.instance().aboutToQuit.connect(self.frame_reader.stop)
         self.ocr_test_done_signal.connect(self.on_ocr_test_done)
         self.video_display_component.ocr_test_requested.connect(self.test_current_frame)
+        # 排队处理, 让拖放来源(如资源管理器)不必等待影片载入
+        self.video_display_component.files_dropped.connect(self.load_files, Qt.QueuedConnection)
         QtWidgets.QApplication.instance().aboutToQuit.connect(self.close_ocr_test)
         print(tr['Main']['AcceleratorWarning'])
 
@@ -630,13 +632,13 @@ class HomeInterface(QWidget):
             self.task_list_component.update_task_status(self.current_processing_task_index, TaskStatus.FAILED)
 
     def load_video(self, video_path):
-        self.video_path = video_path
-        self.frame_reader.detach()
-        video_cap = cv2.VideoCapture(self.video_path)
+        video_cap = cv2.VideoCapture(video_path)
         ret, frame = video_cap.read()
         if not ret:
+            # 打开失败时保留当前的预览
             video_cap.release()
             return False
+        self.video_path = video_path
         self.frame_count = int(video_cap.get(cv2.CAP_PROP_FRAME_COUNT))
         self.frame_height = int(video_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         self.frame_width = int(video_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -664,20 +666,27 @@ class HomeInterface(QWidget):
             "All Files (*.*);;MP4 Files (*.mp4);;FLV Files (*.flv);;WMV Files (*.wmv);;AVI Files (*.avi)"
         )
         if files:
-            files_loaded = []
-            # 倒序打开, 确保第一个视频截图显示在屏幕上
-            for path in reversed(files):
-                if self.load_video(path):
-                    self.append_output(f"{tr['SubtitleExtractorGUI']['OpenVideoSuccess']}: {path}")
-                    files_loaded.append(path)
-                else:
-                    self.append_output(f"{tr['SubtitleExtractorGUI']['OpenVideoFailed']}: {path}")
-            # 正序添加, 确保任务列表顺序一致
-            for path in reversed(files_loaded):
-                # 添加到任务列表
-                self.task_list_component.add_task(path)
-            index = max(0, self.task_list_component.find_task_index_by_path(path))
-            self.task_list_component.select_task(index)
+            self.load_files(files)
+
+    @Slot(list)
+    def load_files(self, files):
+        """打开视频并加入任务列表, "打开"按钮与拖放共用"""
+        files_loaded = []
+        # 倒序打开, 确保第一个视频截图显示在屏幕上
+        for path in reversed(files):
+            if self.load_video(path):
+                self.append_output(f"{tr['SubtitleExtractorGUI']['OpenVideoSuccess']}: {path}")
+                files_loaded.append(path)
+            else:
+                self.append_output(f"{tr['SubtitleExtractorGUI']['OpenVideoFailed']}: {path}")
+        if not files_loaded:
+            return
+        # 正序添加, 确保任务列表顺序一致
+        for path in reversed(files_loaded):
+            # 添加到任务列表
+            self.task_list_component.add_task(path)
+        index = max(0, self.task_list_component.find_task_index_by_path(path))
+        self.task_list_component.select_task(index)
 
     def closeEvent(self, event):
         """窗口关闭时断开信号连接"""

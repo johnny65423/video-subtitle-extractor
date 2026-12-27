@@ -1,3 +1,4 @@
+import os
 import sys
 import cv2
 from PySide6.QtWidgets import QWidget, QVBoxLayout
@@ -17,10 +18,13 @@ class VideoDisplayComponent(QWidget):
     selections_changed = Signal(list)  # 选择框变化信号
     ab_sections_changed = Signal(list)  # AB分区变化信号
     ocr_test_requested = Signal()  # 请求对当前画面做字幕提取测试
+    files_dropped = Signal(list)  # 拖放到预览框的本地文件路径
     
     def __init__(self, parent=None):
         super().__init__(parent)
         self.parent = parent
+        # 支持把影片文件拖放到预览框
+        self.setAcceptDrops(True)
         
         # 初始化变量
         self.is_drawing = False
@@ -218,6 +222,22 @@ class VideoDisplayComponent(QWidget):
         self.shortcut_shift_left = QShortcut(QtGui.QKeySequence("Shift+Left"), self)
         self.shortcut_shift_left.activated.connect(lambda: self.__adjust_slider_value(-1))
         self.shortcut_shift_left.setContext(Qt.ApplicationShortcut)
+
+    @staticmethod
+    def __local_files(mime_data):
+        """取出拖放数据中的本地文件, 忽略文件夹和网址"""
+        paths = (url.toLocalFile() for url in mime_data.urls() if url.isLocalFile())
+        return [path for path in paths if os.path.isfile(path)]
+
+    def dragEnterEvent(self, event):
+        if self.__local_files(event.mimeData()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        files = self.__local_files(event.mimeData())
+        if files:
+            event.acceptProposedAction()
+            self.files_dropped.emit(files)
 
     def step_by_time(self, direction):
         """按控制列设定的秒数前后跳转"""
