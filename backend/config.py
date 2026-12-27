@@ -115,3 +115,5 @@ tr.read(TRANSLATION_FILE, encoding='utf-8')
 BASE_DIR = str(Path(os.path.abspath(__file__)).parent)
 
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
+# 模型已在本地, 略过 PaddleOCR 启动时对模型下载站的连线检查
+os.environ.setdefault('PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK', 'True')
